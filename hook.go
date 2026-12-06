@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +38,10 @@ type handler struct {
 // Watchtower would treat them as a list separator.
 var pathComponent = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$`)
 
-var errForbidden = errors.New("forbidden")
+var (
+	errForbidden   = errors.New("forbidden")
+	errNoContainer = errors.New("no running container uses this image")
+)
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -72,13 +76,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	log = log.With("image", image)
 	log.Info("triggering update")
-	if err := h.triggerUpdate(r.Context(), image); err != nil {
+	sum, err := h.triggerUpdate(r.Context(), image)
+	if errors.Is(err, errNoContainer) {
+		log.Error("nothing to update", "err", err)
+		http.Error(w, fmt.Sprintf("%v: %s", err, image), http.StatusNotFound)
+		return
+	}
+	if err != nil {
 		log.Error("update failed", "err", err)
 		http.Error(w, "update failed", http.StatusBadGateway)
 		return
 	}
-	log.Info("update finished")
-	fmt.Fprintf(w, "updated %s\n", image)
+	if sum == nil {
+		log.Info("update finished", "summary", "none")
+		fmt.Fprintf(w, "updated %s\n", image)
+		return
+	}
+	log.Info("update finished", "scanned", sum.Scanned, "updated", sum.Updated)
+	fmt.Fprintf(w, "updated %s: %d container(s) checked, %d updated\n", image, sum.Scanned, sum.Updated)
 }
 
 // authorize checks the token's claims against the configured policy and
@@ -114,25 +129,52 @@ func (h *handler) authorize(c claims, override string) (string, error) {
 	return image, nil
 }
 
+// updateSummary is the run summary that nickfedor/watchtower returns from
+// /v1/update. containrrr/watchtower returns an empty body instead.
+type updateSummary struct {
+	Scanned int `json:"scanned"`
+	Updated int `json:"updated"`
+	Failed  int `json:"failed"`
+}
+
 // triggerUpdate asks Watchtower to check for and apply a new version of image.
-// Watchtower's API blocks until the update run completes.
-func (h *handler) triggerUpdate(ctx context.Context, image string) error {
+// Watchtower's API blocks until the update run completes. It returns the run's
+// summary, or nil if Watchtower didn't give one. A run that matched no
+// container returns errNoContainer, and one where an update failed returns an
+// error, since Watchtower answers 200 in both cases.
+func (h *handler) triggerUpdate(ctx context.Context, image string) (*updateSummary, error) {
 	// Don't let a CI client that gives up mid-update abort the update.
 	ctx = context.WithoutCancel(ctx)
 	u := h.cfg.watchtowerURL + "/v1/update?" + url.Values{"image": {image}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+h.cfg.watchtowerAuth)
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("watchtower returned %s", resp.Status)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("watchtower returned %s", resp.Status)
+	}
+	var out struct {
+		Summary *updateSummary `json:"summary"`
+	}
+	if json.Unmarshal(body, &out) != nil || out.Summary == nil {
+		return nil, nil
+	}
+	sum := out.Summary
+	if sum.Scanned == 0 {
+		return sum, errNoContainer
+	}
+	if sum.Failed > 0 {
+		return sum, fmt.Errorf("watchtower failed to update %d of %d container(s)", sum.Failed, sum.Scanned)
+	}
+	return sum, nil
 }
