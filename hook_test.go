@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +23,8 @@ type fixture struct {
 	key     *rsa.PrivateKey
 	handler *handler
 	calls   []*http.Request
+	// body is what the fake Watchtower answers /v1/update with.
+	body string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -29,9 +33,10 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{key: key}
+	f := &fixture{key: key, body: summary(1, 1, 0)}
 	wt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.calls = append(f.calls, r)
+		io.WriteString(w, f.body)
 	}))
 	t.Cleanup(wt.Close)
 
@@ -179,5 +184,36 @@ func TestWatchtowerFailure(t *testing.T) {
 	rec := f.post(t, f.token(t, nil), "")
 	if rec.Code != http.StatusBadGateway {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+}
+
+// summary is a /v1/update response body as nickfedor/watchtower writes it.
+func summary(scanned, updated, failed int) string {
+	return fmt.Sprintf(`{"api_version":"v1","summary":{"failed":%d,"restarted":%d,"scanned":%d,"skipped":0,"updated":%d},"timestamp":"2026-12-06T22:00:36Z","timing":{"duration":"22ms","duration_ms":22}}`,
+		failed, updated, scanned, updated)
+}
+
+func TestWatchtowerSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{name: "updated", body: summary(1, 1, 0), status: http.StatusOK},
+		{name: "already current", body: summary(1, 0, 0), status: http.StatusOK},
+		{name: "no container", body: summary(0, 0, 0), status: http.StatusNotFound},
+		{name: "update failed", body: summary(2, 1, 1), status: http.StatusBadGateway},
+		// containrrr/watchtower answers with an empty body.
+		{name: "no summary", body: "", status: http.StatusOK},
+		{name: "not json", body: "ok", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.body = tc.body
+			rec := f.post(t, f.token(t, nil), "")
+			if rec.Code != tc.status {
+				t.Errorf("status = %d, want %d (%s)", rec.Code, tc.status, strings.TrimSpace(rec.Body.String()))
+			}
+		})
 	}
 }

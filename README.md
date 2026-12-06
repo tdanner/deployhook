@@ -39,9 +39,13 @@ The image defaults to `<registry>/<owner>/<repo>`, lowercased, which matches
 update a differently named image under the same owner, pass `?image=<name>`
 without a tag.
 
-The request blocks until Watchtower finishes the update. Watchtower reports
-success even when an update fails, so check Watchtower's own logs and
-notifications for the outcome.
+The request blocks until Watchtower finishes the update. With
+[nickfedor/watchtower](https://github.com/nicholas-fedor/watchtower), which
+reports a summary of each run, the hook answers 404 if no running container
+uses the image (say it was removed, so there was nothing to update) and 502
+if Watchtower failed to update one. Both fail the calling workflow.
+containrrr/watchtower reports success even when an update fails, so with it
+check Watchtower's own logs and notifications for the outcome.
 
 ## Calling it from a workflow
 
